@@ -1,0 +1,19 @@
+# akmon integration record — written by `akmon init`, refreshed on realign.
+# The version this project sits on; a later bump diffs the CHANGELOG window against it.
+mount = "submodule"
+akmon_version = "v0.4.0-58-g64ebeff"
+# ARCHETYPES.md `service`: the contract here is an endpoint surface with a declared error model
+# (docs/design/initial-design.md §7.1, §10), async I/O rules (§4 of AGENTS.md) and service tests
+# (§12). The field reads as <archetype>/<language>; `rust` has no profile in the standard, so the
+# language rules stay documented locally (AGENTS.md §4), per ARCHETYPES.md "Other".
+attached_archetype = "service/rust"
+
+last_realign = "v0.4.0-58-g64ebeff"
+[test]
+# The project's own test command, used verbatim by the release check (BOOTSTRAP §A5).
+# It runs in the pinned container and in CI, never on the development host (AGENTS.md §8).
+runner = "cargo test --workspace"
+
+[check]
+# What `akmon check` runs: the project's own commands, `{files}` becoming the files a run covers.
+ruff = "ruff check {files}"

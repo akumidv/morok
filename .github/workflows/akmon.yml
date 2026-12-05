@@ -1,0 +1,13 @@
+name: akmon
+
+on: [push, pull_request]
+
+jobs:
+  akmon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - run: python3 aitna/akmon/bin/sync.py --check
+      - run: python3 aitna/akmon/bin/verify.py --strict

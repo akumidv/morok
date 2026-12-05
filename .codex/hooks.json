@@ -1,0 +1,70 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/aitna/akmon/hooks/codex-hook.py\" role-on-code",
+            "statusMessage": "Checking akmon role switch"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/aitna/akmon/hooks/codex-hook.py\" analysis-guard",
+            "statusMessage": "Checking analysis-before-mutation"
+          }
+        ]
+      },
+      {
+        "matcher": "collaborationspawn_agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/aitna/akmon/hooks/codex-hook.py\" spawn-guard",
+            "statusMessage": "Keeping a spawned child out of the head's history"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/aitna/akmon/hooks/codex-hook.py\" session-start",
+            "statusMessage": "Loading akmon session reminders"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/aitna/akmon/hooks/codex-hook.py\" learning-reminder",
+            "statusMessage": "Checking the learning-run reminder"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/aitna/akmon/hooks/codex-hook.py\" subagent-start",
+            "statusMessage": "Loading akmon delegate rules"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/aitna/akmon/hooks/codex-hook.py\" work-style",
+            "statusMessage": "Checking for a work-style switch"
+          }
+        ]
+      }
+    ]
+  }
+}

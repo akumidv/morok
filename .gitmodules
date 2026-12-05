@@ -1,0 +1,4 @@
+[submodule "aitna/akmon"]
+	path = aitna/akmon
+	url = https://github.com/akumidv/ai_akmon.git
+	branch = main

@@ -1,0 +1,42 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Release artifacts are never committed; their sha256 is recorded in the tree instead (AGENTS.md §8)
+/dist
+
+# Test output
+/coverage
+*.profraw
+
+# Python (bench/ tooling)
+__pycache__/
+*.pyc
+/bench/out/
+
+# Editor / OS noise
+*.swp
+.DS_Store
+
+# secrets
+*.env
+!*.env.example
+
+# dev-layer venv (provisioned only when the project has no Python environment)
+aitna/.venv/
+
+# local layer (machine state), ergons, worktrees and scratch — never committed
+aitna/.local/
+aitna/.ergon/
+.worktrees/
+.tmp/
+
+# akmon model routing — per-user/per-session artifacts (never committed)
+.claude/model-routing.local.json
+.claude/model-routing.log
+.claude/second-opinion/
+.codex/second-opinion/
+.qwen/second-opinion/
+.opencode/second-opinion/
+.pi/second-opinion/
+.claude/agents/k_*.md
