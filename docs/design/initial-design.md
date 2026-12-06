@@ -283,6 +283,7 @@ promoted to a documented policy; "that's how that backend behaves" is treated as
 |---|---|---|
 | CONNECT handshake, any node, any strategy | `200 Connection established` | empty |
 | Malformed request / oversized header block | `400` | fixed phrase |
+| First bytes are not HTTP — a TLS record on a cleartext listener, a SOCKS greeting, any first octet that cannot begin a method (§8) | `400`, immediately | fixed phrase naming the `http://` proxy URL |
 | A method that is neither proxied (`CONNECT`, §8; `GET`/`HEAD`/`POST`/`PUT`/`PATCH`/`DELETE`/`OPTIONS` in cleartext, §22) nor `TRACE` | `405` | fixed phrase |
 | Target port outside the enabled allow-list | `403` | fixed phrase |
 | Destination matched a bypass rule whose action is `refuse` | `403` | fixed phrase |
@@ -313,6 +314,25 @@ These are known, previously-paid-for traps; the tests in §12.1 are written agai
 - Methods: `CONNECT` per this section, cleartext absolute-form requests per §22, and nothing else;
   `TRACE` is refused. Nothing is parsed after `200`, and on the cleartext path the body is streamed,
   never buffered.
+- A **TLS `ClientHello` on a cleartext listener**, which is what a proxy URL written `https://host:port`
+  produces. morok never listens for TLS (I3, §9), so this is always a client misconfiguration — and the
+  trap is that it looks like a bridge fault. Detection needs no TLS parser: every method this front serves
+  (§8, §22) begins with an ASCII letter, as does every entry of the IANA method registry, so the **first
+  octet** decides before a header is read. `0x16 0x03 …` is a TLS record header and the legacy `0x80` an
+  SSLv2-compatible hello; neither can begin a method, and the record is never parsed beyond that.
+  `MEASURED` 2026-12-06 against the reference contract: bytes that are not a request line never terminate
+  the header block on an empty line, so the read loop waits out its 20 s request timeout
+  (`bench/refbridge.py:57`, `:326-338`) and closes **without any response** — the client reports
+  `Client network socket disconnected before secure TLS connection was established`, the bridge logs a bare
+  `timed out` once per retry, and neither line names the cause, so the operator goes looking at the tunnel.
+  The front therefore answers `400` (§7.1) on the first octet rather than after a timeout, with a body that
+  states the fix: this listener is cleartext HTTP `CONNECT`, the proxy URL must use `http://`. Nothing is
+  dialed and no permit is held — §23.3 puts the shape check before the router. The same rule covers a SOCKS
+  greeting (`0x05`, a client pointed at this port with a `socks5://` URL) and any other first octet that
+  cannot begin a method; the recognised TLS signatures log the fixed reason `tls-on-cleartext-listener`,
+  everything else logs the plain malformed reason. SNI is why the bytes are not parsed further: a
+  `ClientHello` carries the destination name in cleartext, and I4 forbids it in a log line — the reason and
+  the front key are all that is recorded.
 
 ## 9. Configuration & CLI
 
@@ -381,12 +401,15 @@ Compatibility: `/_bridge/status` stays the default path because external tooling
 {
   "version": "…", "uptime_sec": 0,
   "tunnels": {"active": 0, "peak": 0},
-  "connections": {"accepted": 0, "refused_limit": 0},
+  "connections": {"accepted": 0, "refused_limit": 0, "not_http": 0},
   "nodes": [{"key": "node-0", "state": "alive", "ok": 0, "fails": 0,
              "consecutive": 0, "dead_until": null, "connect_p95_ms": null,
              "last_reason": "refused"}]
 }
 ```
+`not_http` counts the streams rejected on their first octet (§8) — the operator-visible half of a proxy
+URL written with the wrong scheme: it says "something is dialing this listener in another protocol", and
+nothing more.
 `last_reason` values come from the closed enum. Node addresses are not in the payload — the key
 already maps to them in local config, and duplicating them would put the egress inventory in
 whatever collects this endpoint. The same rule covers the `ssh` alias of a supervised node (§19):
@@ -421,8 +444,11 @@ No milestone is done without its tests, and no gate may be reported green withou
 SOCKS5 codec against byte fixtures: every `ATYP`, the 4-byte-header trap (§8), truncated streams,
 `NMETHODS` lying about list length, over-long domain, unsolicited `METHODS`. HTTP parser: split
 headers, leading/trailing whitespace, oversized header block, pipelined `CONNECT`, body after
-`200` must be delivered untouched. Router: hash determinism, fifo ordering, marked-dead tailing,
-"all dead ⇒ try all", budget split across attempts, permit release on cancel.
+`200` must be delivered untouched. A first octet that cannot begin a method: the TLS-record signature and
+the SOCKS greeting each labelled with their own reason, an unrecognised byte with the plain malformed one,
+and all three answered without waiting on the header timeout (§8). Router: hash determinism, fifo
+ordering, marked-dead tailing, "all dead ⇒ try all", budget split across attempts, permit release on
+cancel.
 
 ### 12.2 Integration
 Against a **real** `sshd` in a container, i.e. a genuine `ssh -D` SOCKS5 listener — not a mock:
@@ -465,6 +491,12 @@ Against a **real** `sshd` in a container, i.e. a genuine `ssh -D` SOCKS5 listene
     absence of a close before the last byte. Backpressure slows the producer; it never ends a stream
     (§20 deviation 11). The test also asserts `Proxy-Authenticate` appears nowhere, since there is no
     authentication for it to satisfy (§15.3).
+16. **a foreign protocol on the listener:** a real TLS `ClientHello` written to the cleartext front is
+    answered `400` while its handshake is still waiting — asserted by the reply arriving before the request
+    timeout would have fired, not by a wall-clock value — with zero sockets opened towards any egress and
+    zero permits held (§23.3), the log carrying the fixed reason and none of the record's bytes (SNI in
+    particular, I4), and the counter of §10 moved by one. The same three assertions run against a SOCKS
+    greeting and against a first octet that is neither (§8).
 
 Test ports come from one configurable range, disjoint from any deployment range, and every test
 binary asserts the whole range is free before binding. `MEASURED` Colliding with a live port cost
@@ -507,7 +539,7 @@ recorded in the tree. Built binaries never enter git.
 | # | Scope | Definition of done |
 |---|---|---|
 | **M0** | Workspace, crates, CI, CLI skeleton with strict validation, error enum, `dummy` transport, port-range test helper. | All §12.5 gates green in CI; `--listen :8080` and an unknown flag both fail at startup with a named reason. |
-| **M1** | SOCKS5 client codec + single-node CONNECT happy path. | §12.1 codec fixtures; §12.2 items 1–2 and 15 — the pump must not truncate from the day it first exists. |
+| **M1** | SOCKS5 client codec + single-node CONNECT happy path. | §12.1 codec fixtures; §12.2 items 1–2, 15 and 16 — the pump must not truncate, and a foreign protocol on the listener must be refused loudly, from the day each first exists. |
 | **M2** | Nodes, strategies, health counters, probes, pre-Established retry on a shared budget, **bypass matching** (§23: matcher grammar, named classes, the declared direct path, and the one check order of §23.3). | §12.2 items 3–5, 7; router unit tests including "all dead ⇒ try all"; matcher tests proving a literal-IP rule never matches a name, that no name is ever resolved to decide a match, and that an unqualified rule refuses rather than dials (§15.10). |
 | **M3** | Status endpoint, `--allow-port`, `--max-conns`, SIGHUP drain, **fronts** (§17: named listeners, node subsets, admin-front placement, per-front caps), **cleartext forwarding** (§22). | §12.2 items 6, 7, 9; reload test proving a live tunnel survives a node-set change; a test proving a restricted front `502`s instead of spilling into another node; a pinned front answering `405` on the status path; §12.2 item 13 for the cleartext mode. |
 | **M4** | Normalizer extraction, `dummy` transport in CI, behavioural harness + golden file, latency-band measurement, **resolution policy** (§18). | §12.3 over `socks5` and `dummy` with an empty front diff (§5.3); every §7 row covered by at least one assertion; the three prohibited resolution paths of §18 each proven unreachable. |
@@ -798,6 +830,7 @@ the Rust design deliberately differs, it is listed here rather than discovered i
 | 9 | one listener, one shared pool | fronts (§17) | Pinning by port is the only model that gives a user "this destination, that egress" without a per-destination policy language. |
 | 10 | tunnels are somebody else's problem | supervises them (§19) | Availability promise in §2. |
 | 11 | **the byte pump truncates responses.** The pump sets both sockets non-blocking, then calls `sendall`; a full peer buffer raises `BlockingIOError`, the `except OSError` ends the pump, and the `finally` shuts down *both* directions — so a body stops at an arbitrary byte count **after `200` was already sent to the client**. `MEASURED` 2026-12-05, reproduced in the closed loop at a single tunnel and at every unthrottled concurrency level, by the harness's completion check (§21.1) | blocking sends, so a fast producer is slowed by a slow consumer; a stream ends on EOF, on the idle timer, or on a real error, and those three are distinguishable in the log (§7, AGENTS.md §4 "pump with explicit backpressure") | The reference's own docstring says *"sendall on a blocking socket is what applies backpressure"* — and the statement above it removes the blocking. This is silent data loss on a proxy that already promised success, and it is a correctness argument for the rewrite that does not depend on any throughput number. |
+| 12 | a stream whose first octet is not HTTP — a TLS `ClientHello`, which is what a proxy URL written `https://` produces — is held for the 20 s request timeout and then closed with **no response at all**, logging `timed out` (`MEASURED` 2026-12-06: the client side of the same event reads `Client network socket disconnected before secure TLS connection was established`) | `400` on the first octet, body naming the `http://` form, one fixed reason logged, a counter moving (§8) | A stall that ends in silence is indistinguishable from a dead egress, and it sends the operator to debug the tunnel when the mistake is one character in a client's URL. The reference inherited this from its own header loop; a rewrite that reproduces it has learned nothing about why a proxy must be legible. |
 
 **Adopted unchanged** (so a future change is a decision, not an oversight): 64 KiB pump buffer
 and the 64 KiB header cap answering `431`; keepalive `30/10/3`; `--idle-timeout 3600`, `0` =
@@ -1042,7 +1075,9 @@ person who does will type the flag.
 ### 23.3 Where the checks happen, in one order
 
 `400` shape and method → **bypass match** → `--allow-port` → `503` limits → route (§17 front subset)
-→ transport. The order is normative: the behavioural harness (§12.3) asserts it, because a client must
+→ transport. The first step carries the first-octet test of §8: a stream that cannot be HTTP is answered
+there, before a bypass is matched, a permit is taken or a socket is dialed. The order is normative: the
+behavioural harness (§12.3) asserts it, because a client must
 get `403` for a denied port and `502` for a dead egress reproducibly, and a
 bypassed destination must not consume a connection permit.
 
@@ -1104,6 +1139,12 @@ then configured deliberately.
    never reinstalling;
 5. a destination that only worked because of a filter rule in the old proxy is found by the parity
    run before the move, not after: the checklist of §24 is the input to it.
+6. a Python build reaches production only as an **installed copy** in the operator's own install
+   directory, with its `sha256` recorded when it is placed there — the posture M6 takes for the binary.
+   A service never runs the file inside a working checkout, because a checkout is exactly where the next
+   untested edit lands; this repository names no install path, no port and no unit name (§1), so the
+   prefix belongs to the operator's tooling, not here. Repointing a service and restarting it stay the
+   owner's action.
 
 ## 27. Prototype-first route — `DECIDED` 2026-12-05
 
@@ -1123,20 +1164,34 @@ cross-reference in this document and in `docs/measure/` speaks them.
 | # | Stage | Output | Gate |
 |---|---|---|---|
 | **P0** | Spec audit — walk §5–§13, §17, §18, §22, §23 and mark every point whose behaviour is not decidable from the text. | A gap list: one line each for what is missing and which §12.2 assertion would pin it. | An accepted gap is closed **in this document** before P1 code; none is improvised inside the prototype. |
-| **P1** | The prototype in `pyproto/`: fronts (§17), selection and health (§6), resolution policy (§18), bypass (§23), cleartext (§22), canonical outcomes (§7). | An executable reading of the contract, with its own tests. | `ruff` clean; every §12.2 item reproduced as an assertion; the no-direct-connection check green over a real tunnel. |
+| **P1** | The prototype in `pyproto/`: fronts (§17), selection and health (§6), resolution policy (§18), bypass (§23), cleartext (§22), canonical outcomes (§7). | An executable reading of the contract, with its own tests. Seeded 2026-12-06 by relocating the operator's deployed bridge (§27.2), so what remains is the contract's missing half, not a first draft. | `ruff` clean; every §12.2 item reproduced as an assertion; the no-direct-connection check green over a real tunnel. |
 | **P2** | Staging deployment on the development host, on a staging port (§27.3), verified with `bench/measure.py` in live mode and with two nodes. | A record in `docs/measure/` in the shape of C-1 and L-2: question, regime, command, ratios, caveats, verdict. | Nothing reaches a production listener that has not passed P2 — and reaching it stays the owner's action (§26). |
 | **P3** | The Rust port: M0…M8 as written, with parity added to each definition of done. | The shipped binary, plus a parity report. | §12.5 and the §2 verdict, unchanged. |
 
-### 27.2 Three Python bridges, three roles
+### 27.2 Two Python bridges, two roles
 
-The route puts a third Python bridge beside two that already exist, and the measurement method survives
-only if they stay distinguishable.
+`DECIDED` 2026-12-06, amending the same section: **the deployed bridge is `pyproto/`**. It was relocated
+here from the operator's tooling instead of being written beside it, so the program carrying real clients
+and this repository's executable reading of the contract are one file with one line of development. The
+argument is a measurement taken the day of the move: the copy in `bench/refbridge.py` differs from the
+program it was ported from by 70 hunks, and every one of them is hygiene — English comments, mandatory
+`--listen`/`--socks`, no destination-named log line. Two files that far apart mean every fix gets written
+twice or one of them quietly rots.
 
 | Artifact | What it is | May it get better | Compared on |
 |---|---|---|---|
-| the operator's deployed bridge | the production service, carrying real clients today | never touched from this repository (§26) | nothing — it is what P2 eventually replaces |
 | `bench/refbridge.py` | the sanitized 1× baseline, frozen on purpose (AGENTS.md §7) | **no** — an improved baseline stops being a baseline | **throughput**, in the closed throttled regime (§21) |
-| `pyproto/` | the specification made executable | yes — it is the thing under development | **protocol behaviour only** (§27.4) |
+| `pyproto/` | the specification made executable, and the program the operator installs | yes — it is the thing under development | **protocol behaviour only** (§27.4) |
+
+What the move gives up is the third row of the original table — a production service this repository could
+not touch — and that protection is restated where it now lives rather than dropped: production runs an
+**installed copy**, never the checkout (§26 rule 6); the P2 gate still stands between a change and that
+copy; and §27.3 keeps a development build from binding the production listener at all. `bench/refbridge.py`
+keeps the defects it was frozen with — the stall §8 now forbids, deviation 8's `Proxy-Authenticate`,
+deviation 11's truncating pump — because it is the yardstick, while `pyproto/` sheds them one named test at
+a time. The move itself changed no protocol behaviour: with string literals normalised away, the two files
+differ in the language of their messages, one named timeout constant, the removal of a destination from a
+log line, and the startup validation that `--listen` must carry a host (I5).
 
 ### 27.3 Staging ports
 
@@ -1171,8 +1226,9 @@ decided against the text here — never by majority, never by updating the golde
 ### 27.5 What this route does not change
 
 - morok ships as one Rust binary (§11). `pyproto/` is published as the record of how the design was
-  validated; nothing under `crates/` depends on it, as with `aitna/` (§3), and it is in no release
-  artifact.
+  validated, and it is also the program the operator installs (§26 rule 6) — the two roles do not merge:
+  the installed thing is a copy, and the checkout stays a development tree. Nothing under `crates/`
+  depends on it, as with `aitna/` (§3), and it is in no release artifact.
 - §20 stays the deviation table of the **baseline**. A defect the prototype finds in itself is a failing
   test in `pyproto/`, not a row there.
 - §21's method, both regimes and the delivered-fraction rule are untouched; P2 runs on them and records
