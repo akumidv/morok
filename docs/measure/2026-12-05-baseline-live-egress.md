@@ -74,11 +74,17 @@ L-1b — sanitized baseline. Peak at 2 tunnels. 125 samples, `direct_connections
    paced by the path rather than by the process does not fill a send buffer. So the sample is one
    unreproduced observation, the level stays void, and its run is normalized to its **peak level**
    rather than to 1 tunnel.
-2. **One egress, and still only one available.** Nothing here speaks to failover, stickiness across
-   nodes, or the §17 isolation rule. §15.2 has since been decided — the egress count is not
-   predetermined — but the host carries **one** tunnel definition, so the re-run could not add a second
-   exit either. Until a second one exists, C-3t and C-6 in the closed record are the only failover
-   evidence this project has, and §15.1 and §15.4 stay open on measurement, not on decision.
+2. **Two nodes became available; two networks did not.** Nothing here speaks to failover, stickiness
+   across nodes, or the §17 isolation rule. §15.2 has since been decided — the egress count is not
+   predetermined — and the host can carry a second tunnel on another loopback port, which was measured
+   today: both endpoints exit at the **same** source address, while a direct connection from the same
+   machine exits at a third, different one. **What the pair therefore measures is node mechanics —
+   selection across two endpoints, dead-node marking, pre-`200` retry, front isolation — and explicitly
+   not path independence**, which is what §15.1 and §15.4 ask and which needs an exit in another network
+   that only the operator can provide. The pair is reproducible rather than hand-built:
+   `scripts/staging-tunnel.sh start|stop|status` raises and drops the second endpoint, installs nothing,
+   and refuses to bind a port something already holds. C-3t and C-6 in the closed record remain the only
+   failover evidence this project has until then.
 3. **L-1a and L-1b are not a fair A/B against each other.** Different processes, different lifetimes
    (one long-running and warm, one started by the harness seconds before its first level), windows
    about a minute apart on a shared link. The ordering of the two curves is suggestive. A parity claim
@@ -141,16 +147,30 @@ L-2b — sanitized baseline, harness-launched on the same SOCKS endpoint, 181 sa
   discovered rather than typed — and the per-tunnel collapse with handshake queueing, the median tunnel
   holding a fifth to a quarter of its single-stream rate at 8 tunnels while aggregate sits flat. That is
   §7's facade leak observed on a real link, in a regime where neither process bottlenecked at one tunnel.
-- **The strict check caught a wrong command line before it caught a bridge.** With a mistyped target
-  path, the run reported `delivered 0.0 %` and `SHORT` at every level and exited non-zero, instead of
-  printing a confident aggregate three orders of magnitude below the same chain's working figure. Its
-  wording is still imprecise — the instrument reads bytes and never the response status line, so a `404`
-  with a short body is named a truncated body rather than a wrong target. That is an open harness gap,
-  recorded here rather than fixed quietly mid-measurement.
+- **Where the denominator comes from, and what that does and does not prove.** `delivered` divides by the
+  harness's `--target-bytes`, not by anything the target declared: `bench/measure.py` never parses the
+  response head, so the recorded JSON holds `expected_bytes` derived from that flag. The claim was
+  corroborated out of band on the same evening — the same request over the same tunnel answered
+  `HTTP/1.1 200 OK` with `Content-Length: 33554432`, equal to the flag — but that capture postdates the
+  run and is not part of its evidence, so **every `delivered` figure above rests on a flag until the
+  instrument reads the framing itself.** Two consequences bind this record. A level reported as `win`
+  (L-2b level 1 among them: 93.6 % of the promised body, stream still open at the deadline,
+  `incomplete_tunnels: 0`) is the instrument saying "the window ended", which it cannot yet distinguish
+  from "the stream stalled short of the declared length" — a healthy window and a wedged socket look the
+  same to a byte counter with no `Content-Length` to compare against. And a wrong target path is reported
+  as a truncated body rather than a wrong path, because a `404` with a small body is, to this instrument,
+  indistinguishable from a cut `200`. The fix is queued as one change (read the response head; take the
+  expected size from `Content-Length` and record it; make a mismatch with `--target-bytes` a startup
+  error naming both numbers; split *window* into stalled and live, with only a stalled shortfall
+  failing). Until it lands, quote L-2 figures as rates of what was asked for, never as completions, and
+  re-take the run before any number here is used as a goalpost.
 
 L-2 supersedes L-1 as the reference curve for M5 (L-1b level 1 is void and L-1's A/B ordering is now
-known to be confounded). What is still owed is not a re-run of this pair but a **second egress**, which
-the host does not yet carry; until it exists, §15.1 and §15.4 close on measurement rather than decision.
+known to be confounded). Two things are still owed on this leg: the instrument must take its expected size
+from the target's own framing rather than from `--target-bytes` (§21.1, owed), and a second egress **in
+another network** — the host can carry two tunnels to the same one, which is what
+[the N record](2026-12-05-two-nodes-one-path.md) measures, and it changed the reading of this one: part of
+the plateau below is the capacity of a single `ssh -D` forward, not of the path.
 
 **Verdict.** §2 leg A's premise is confirmed on a real path by three independent runs of two chains, and
 so is §7's premise that a thread-per-connection bridge leaks load into handshake latency. Ranking one

@@ -118,6 +118,54 @@ fraction of the requested body each level delivered, what percent of the run's o
 and 16 tunnels, whether time-to-`200` moved — with the command line that produced it. Recorded runs and
 their verdicts live in [`docs/measure/`](../docs/measure/README.md), whose README owns the format.
 
+## What a level now reports, and what fails a run
+
+Each level prints its delivered fraction **with the divisor and where it came from**:
+
+```
+2 tunnels   delivered 100.0% of 67108864B declared   errors 0   win 0   stall 0
+```
+
+`declared` means the divisor is the target's own `Content-Length`, so the fraction is a completion claim.
+`asserted` means the target announced nothing and the divisor is `--target-bytes`: the number is printed,
+but such a level cannot certify completion and fails the run unless `--allow-partial` is given. Same for a
+level with an errored tunnel — an errored tunnel used to be reportable as a clean rate, which was the worst
+hole this instrument had.
+
+A body ends in one of four ways, and the difference is the measurement: *cap* (the announced body arrived),
+*window-live* (the window ended while bytes were still arriving — a rate), *window-stalled* (the window ended
+with the stream silent below the announced body — a stopped transfer, not a fast one), *eof* (the far end
+hung up inside the window). Silence counts as a stall only past `max(STALL_SEC, STALL_RATIO × window)`, and
+only against a declared size: with no announced length there is no incomplete transfer to report, and
+calling a slow link dead is as useless as missing a real stop. **The bound is a chosen floor plus a share of
+the window; the gap distribution it should be calibrated against is now recorded per level as
+`max_gap_ms`, and no live run has yet been used to set it.** Where the bound bites is not hypothetical: this
+suite's own `window expired while still arriving` case, while written with a byte cap that left the
+stream silent for 1,2 s at the end of a 3,0 s window, was judged `window-stalled` — correctly by the
+rule, wrongly about the world. Read a `stall` verdict against your window length before believing it on a
+short one, and prefer `--seconds` long enough that `STALL_RATIO * window` exceeds the pauses your path
+really takes.
+
+`python3 bench/test_measure.py` pins all of this with eight named cases over fake origins and a fake bridge
+(no network, ephemeral ports). It also runs against any other copy of the instrument, which is how a
+behaviour claim about the old version gets evidence rather than narration:
+
+```bash
+git show HEAD:bench/measure.py > /tmp/old.py
+MOROK_MEASURE_PATH=/tmp/old.py python3 bench/test_measure.py --report
+```
+
+## Two probe commands that lie
+
+- `curl --noproxy '*'` disables proxying **including** an explicit `--socks5-hostname`/`-x`: the same probe
+  then succeeds over a direct connection while the endpoint is dead. Unset the variables instead
+  (`env -u http_proxy -u https_proxy … curl --socks5-hostname …`), and treat "proxy and direct agree" as a
+  failed test.
+- `ssh -o ClearAllForwardings=yes` also clears forwards given on the command line, so `-D` vanishes and the
+  session sits connected, healthy, forwarding nothing — `ExitOnForwardFailure` has nothing to fail on.
+  Verify a tunnel by carrying traffic through it, never by the process existing.
+
+
 ## Rules for these files
 
 - **`refbridge.py` is frozen.** Fixing its style, its IPv6 handling, its status-payload shape or

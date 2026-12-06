@@ -481,7 +481,8 @@ defect, always — never a golden-file update to absorb it.
 time-to-`200`, side-by-side with the reference bridge on agent-shaped traffic. The closed-loop
 instrument for this is `bench/measure.py` (§21) — it already reproduces the baseline's regression
 at 16 tunnels and asserts the no-direct-connection invariant (C-1, record of 2026-12-05); the
-real-egress run is what converts the ratio into the §2 verdict, and its reference curve is L-1.
+real-egress run is what converts the ratio into the §2 verdict, and its reference curve is **L-2** in
+the live record (L-1 is superseded: one void level, and an A/B ordering now known to be confounded).
 Both are recorded in `docs/measure/`, whichever way the verdict lands.
 
 ### 12.5 CI gates
@@ -515,6 +516,10 @@ recorded in the tree. Built binaries never enter git.
 | **M7** | **Tunnel supervision** (§19): child lifecycle, argv guardrail, unix-socket endpoints, `ssh -O check` liveness, bounded restarts, drain on reload, orphan-free shutdown. | Real `sshd` in the container: killing the child recovers the node without a client-visible error beyond latency; a unit test asserting the exact argv; `--help` and config cannot express a weakened host-key check; no orphan after `SIGTERM`. |
 | **M8** | **Parent-proxy transport** (§25) — `DECIDED` §15.12, in scope. | `http-connect` passes the §12.3 behavioural harness with an empty `front` diff (§5.3); a front whose nodes are all `CONNECT`-only parents answers the canonical `path-unsupported` reason for a cleartext request instead of rerouting. |
 
+**Pre-stages.** P0–P3 of §27 run ahead of M0 and do not renumber it. P0 audits this document, P1 builds
+`pyproto/`, P2 verifies it on a staging port, and P3 *is* M0 onward with §27.4 parity added to each row's
+definition of done.
+
 `DECIDED` Nothing past M1 is designed in detail here; each milestone amends this document before
 its code lands. M7 no longer waits on the M5 verdict: §15.7 was settled in favour of the capability
 leg, so supervision is planned work rather than a reward for a throughput number — it runs after
@@ -538,8 +543,9 @@ M4, whose normalizer it depends on.
    not a design input, so no policy earns its complexity from an assumed count. `hash`, `fifo` and
    `round` (§6.1) stay the whole policy story; nothing may hold an array sized by the node count; the
    status document, the caps and the fronts have to behave at 1 and at 16 nodes. That also leaves the
-   live measurement owing a second egress (§15.4), and the host carries **one** tunnel definition, so
-   what is missing is the *capability*, not a re-run.
+   live measurement owing a second egress (§15.4). A second tunnel on this host was measured today and
+   exits at the **same** address as the first, so what is missing is an exit in another **network** — a
+   capability, not a re-run (live record, caveat 2).
 3. ~~**Authentication on a loopback-only listener**~~ — `DECIDED` 2026-12-05: **not planned**, so
    `--basic-auth` is removed from §9 rather than defaulted, and `407` leaves the canonical table of
    §7.1: an outcome with no way to satisfy it is a bug surface, not a feature. The security model stays
@@ -549,7 +555,16 @@ M4, whose normalizer it depends on.
    `Proxy-Authenticate` header stays deleted (deviation 8).
 4. **Second-path measurement** — as soon as another egress in a different network exists: if its
    path is equally the bottleneck, throughput leaves the topic entirely and availability becomes
-   the only motivation.
+   the only motivation. **Half-closed 2026-12-05 by the N record:** a second tunnel to the *same* egress
+   host shares its source address, so it measures node mechanics over a real path, and it did — failover
+   with a real refusal (0 client errors, node marked dead, I1 green over 36 samples), `fifo` leaving a
+   healthy second node at zero connections, and a dead node staying `alive: true` until something dials it.
+   **§17 front isolation is still not measured**, because the only bridge that could be run on staging has
+   no fronts — it waits on `pyproto/` (§27, P1). Two things this item now owes: an exit in another network,
+   which remains the open half; and a new question the run set raised — one `ssh -D` forward appears to cap
+   a node's own capacity (a second tunnel on the same path lifted the 4-tunnel aggregate by ×1.45–×1.49,
+   while a second tunnel left idle lifted nothing), so "the link is the bottleneck" has to be re-tested
+   against "the tunnel is", or M5 will book a transport artifact as a property of the path.
 5. ~~**License**~~ — `DECIDED` 2026-12-05: **MIT**, recorded in `LICENSE` at the repository root and
    declared as `license = "MIT"` in the workspace metadata when M0 creates it. The copyright line reads
    `the morok authors` — the least the repository can assert without publishing who ran it (§1); whoever
@@ -844,6 +859,20 @@ belongs to the design is what the run forced on the method:
   *eof* fails the run; `--allow-partial` downgrades it to a reported number, and every level prints its
   delivered fraction with `SHORT(n)` or `win(n)`, so the two cannot be confused by a reader either.
   Accepting `200` as success was the mistake: a truncated body is indistinguishable from a fast level.
+- **…and the divisor of a delivered fraction is itself a claim, so it needs a source.** `IMPLEMENTED`
+  A delivered fraction divides by the target's own `Content-Length`, which the instrument now reads and
+  records; when the target announces no length the fraction is printed as *asserted* and such a level cannot
+  certify completion. A disagreement between `--target-bytes` and the declared size is a startup error naming
+  both numbers, because the operator's typed constant is not evidence about the target. *window* split into
+  *live* and *stalled* on a bound of `max(1 s, 20 % of the window)`, silence counting only against a declared
+  size, and an errored tunnel now fails the run instead of being averaged into a rate — the old gate let a
+  level whose single tunnel was reset mid-body exit zero. What it fixed and what it did not is pinned by
+  `bench/test_measure.py`, which can be run against any copy of the instrument; measured against the version
+  committed on 2026-12-05, six of its eight cases changed behaviour, and the byte counts it replaces were
+  inflated by one response head per tunnel (84 B against the harness's own origin, ≈1.5 KiB against a live
+  HTTPS target). The stall bound is still a chosen number, not a measured one: the instrument now records
+  `max_gap_ms` per level precisely so the next live runs can set it from data.
+
 - **The check earned its keep the hour it landed.** It found the truncation *in the reference itself*
   (§20 deviation 11: the pump sets its sockets non-blocking, then `sendall`s, so a full peer buffer ends
   the stream and closes both directions after `200` was sent). Chasing that attribution exposed two
@@ -1075,3 +1104,78 @@ then configured deliberately.
    never reinstalling;
 5. a destination that only worked because of a filter rule in the old proxy is found by the parity
    run before the move, not after: the checklist of §24 is the input to it.
+
+## 27. Prototype-first route — `DECIDED` 2026-12-05
+
+The specification is implemented in Python before it is implemented in Rust, and the Python build is the
+oracle the Rust port is checked against. The reason is the shape of this project's risk: the hard part is
+not Rust, it is the residue in a thousand-line behaviour contract — corners where §5–§13 and §22–§25 say
+enough to review a patch by and not enough to write one from. A bridge of a few hundred lines of stdlib
+Python makes each of those corners observable for the cost of an afternoon and leaves the port with
+something stronger than a document to diff against. Deviation 11 (§20) is the argument in one example: it
+was found by *running* two programs against each other, not by reading either.
+
+### 27.1 The stages, all before M0
+
+Their numbering is deliberately separate: the milestone table of §14 keeps its identifiers, because every
+cross-reference in this document and in `docs/measure/` speaks them.
+
+| # | Stage | Output | Gate |
+|---|---|---|---|
+| **P0** | Spec audit — walk §5–§13, §17, §18, §22, §23 and mark every point whose behaviour is not decidable from the text. | A gap list: one line each for what is missing and which §12.2 assertion would pin it. | An accepted gap is closed **in this document** before P1 code; none is improvised inside the prototype. |
+| **P1** | The prototype in `pyproto/`: fronts (§17), selection and health (§6), resolution policy (§18), bypass (§23), cleartext (§22), canonical outcomes (§7). | An executable reading of the contract, with its own tests. | `ruff` clean; every §12.2 item reproduced as an assertion; the no-direct-connection check green over a real tunnel. |
+| **P2** | Staging deployment on the development host, on a staging port (§27.3), verified with `bench/measure.py` in live mode and with two nodes. | A record in `docs/measure/` in the shape of C-1 and L-2: question, regime, command, ratios, caveats, verdict. | Nothing reaches a production listener that has not passed P2 — and reaching it stays the owner's action (§26). |
+| **P3** | The Rust port: M0…M8 as written, with parity added to each definition of done. | The shipped binary, plus a parity report. | §12.5 and the §2 verdict, unchanged. |
+
+### 27.2 Three Python bridges, three roles
+
+The route puts a third Python bridge beside two that already exist, and the measurement method survives
+only if they stay distinguishable.
+
+| Artifact | What it is | May it get better | Compared on |
+|---|---|---|---|
+| the operator's deployed bridge | the production service, carrying real clients today | never touched from this repository (§26) | nothing — it is what P2 eventually replaces |
+| `bench/refbridge.py` | the sanitized 1× baseline, frozen on purpose (AGENTS.md §7) | **no** — an improved baseline stops being a baseline | **throughput**, in the closed throttled regime (§21) |
+| `pyproto/` | the specification made executable | yes — it is the thing under development | **protocol behaviour only** (§27.4) |
+
+### 27.3 Staging ports
+
+§12.2 already requires tests to take ports from one configurable range, disjoint from any deployment
+range. This route adds the deployment side of the same rule, because a development build and a production
+bridge share this machine:
+
+- the prototype is given its listen address **only** through the environment at its entry point, and no
+  file in this repository names a production address (§1);
+- it refuses to start when that address is already in use, naming the port and saying another process
+  holds it — so pointing a development build at a live listener is a startup error, not an outage. With a
+  supervisor restarting it, that error must be loud: a failing bind is reported once, with the port, and
+  the unit's restart limits stay visible in the example file;
+- the M6 example unit carries the same posture as everything else here: a placeholder address, with the
+  real one appearing only in the operator's own unit.
+
+### 27.4 Parity is behaviour, never rate
+
+Parity means the observable surface: the status code for every §7.1 row, the framing of a cleartext
+response (§22), which headers exist and which are stripped, which `CanonicalError` a transport condition
+maps to, which node a destination selects under each strategy (§6), close semantics and the full byte
+count of a body (the §12.2 item 15 rule), and the shape of the status document (§10).
+
+Rates are excluded on purpose. The prototype's concurrency shape belongs to Python, not to morok, so
+grading a Rust port against an interpreter's throughput would measure the language. Throughput keeps its
+single home: §21, in the closed throttled regime, against the frozen baseline.
+
+The instrument is §12.3's behavioural harness run against both binaries. The golden file is owned by this
+document, not by either implementation: when the two disagree, one of them is wrong, and which one is
+decided against the text here — never by majority, never by updating the golden file (§12.3).
+
+### 27.5 What this route does not change
+
+- morok ships as one Rust binary (§11). `pyproto/` is published as the record of how the design was
+  validated; nothing under `crates/` depends on it, as with `aitna/` (§3), and it is in no release
+  artifact.
+- §20 stays the deviation table of the **baseline**. A defect the prototype finds in itself is a failing
+  test in `pyproto/`, not a row there.
+- §21's method, both regimes and the delivered-fraction rule are untouched; P2 runs on them and records
+  under the same contract (`docs/measure/README.md`).
+- No invariant is relaxed for the prototype. I1–I8 bind it exactly as they bind the Rust build, and P1 is
+  where a violation shows up cheaply instead of in review.

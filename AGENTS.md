@@ -193,8 +193,12 @@ cargo audit
 
 ## 10. Language
 
-Documentation, comments, commit messages, identifiers: **English**. Design discussion with the owner
-may happen in any language; the repository record does not.
+Documentation, comments, commit messages, identifiers: **English**. The user-facing description follows
+the same rule at its source: `README.en.md` is written first, and `README.md` is the Russian translation
+of it — a change lands in the English file and is carried into the Russian one in the same edit, never
+the other way round, because a translation cannot author content the source does not have.
+`python3 scripts/check-readme-sync.py` owns the pair's agreement and runs with any change to either
+file. Design discussion with the owner may happen in any language; the repository record does not.
 
 ## Dev layer — akmon (developing the project)
 

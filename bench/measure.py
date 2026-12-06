@@ -60,11 +60,19 @@ EGRESS_BACKLOG = 256
 DEFAULT_LOAD_SECONDS = 15.0
 PUMP_DIRECTIONS = 2
 PUMP_POLL_SEC = 5.0  # how long an idle relay waits before re-checking; data and EOF wake it earlier
-# How a tunnel's body ended; only a short EOF is a defect, and _drain is what tells them apart.
+# How a tunnel's body ended, and how long silence counts as one. A window that ran out on a stream
+# still receiving bytes is a rate; a stream that fell quiet by the deadline, or hung up inside its
+# window, is a defect. _drain is what tells them apart (design §21.1).
 ENDED_EOF = "eof"
 ENDED_CAP = "cap"
-ENDED_WINDOW = "window"
+ENDED_WINDOW_LIVE = "window-live"
+ENDED_WINDOW_STALLED = "window-stalled"
 ENDED_ERROR = "error"
+STALL_SEC = 1.0   # floor: never call a stream stalled for less silence than this, whatever the window
+STALL_RATIO = 0.2  # and never for less than this share of the window (MEASURED, see bench/README.md)
+POLL_SEC = 0.5   # how often a silent stream is woken to look at the clock; not a verdict threshold
+STATUS_LINE_FIELDS = 2   # version, status code, and an optional reason phrase
+STATUS_CODE_DIGITS = 3   # RFC 9112: three digits, nothing else
 PORT_BYTES = 2
 
 # SOCKS5 (RFC 1928) values this file speaks, named so the relay reads as a protocol.
@@ -137,6 +145,7 @@ class DirectWatch:
         self.interval = interval
         self.ss_path = ss_path
         self.samples = 0
+        self.missed = 0
         self.offenders: dict[str, int] = {}
         self.unavailable: str | None = None
         self._stop = threading.Event()
@@ -160,7 +169,10 @@ class DirectWatch:
             out = subprocess.run([self.ss_path, "-Htnp", "state", "established"],
                                  capture_output=True, text=True, timeout=5, check=False).stdout
         except (OSError, subprocess.TimeoutExpired):
-            self.unavailable = "ss query failed: no host-level direct check"
+            # One failed query must not discard the samples that did happen. A frozen egress process is
+            # enough to stall an `ss` walk of /proc, and a run that was watched for 65 samples before
+            # that would otherwise report "no check" — measured, not assumed (§21.1).
+            self.missed += 1
             return
         self.samples += 1
         for peer in self._peers(out):
@@ -194,10 +206,14 @@ class DirectWatch:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
+        if self.samples == 0 and self.unavailable is None:
+            self.unavailable = (f"no usable ss sample in {self.missed} attempts: "
+                                "no host-level direct check")
         return {
             "host_level_check": self.unavailable is None,
             "note": self.unavailable,
             "samples": self.samples,
+            "missed_samples": self.missed,
             "direct_peers": sorted(self.offenders),
             "direct_connections": len(self.offenders),
         }
@@ -669,14 +685,21 @@ class TunnelOutcome:
     """What one tunnel did: the answer it got, how long the handshake took, what it moved.
 
     ``ended`` says *why* the body stopped, which is the difference between a measurement and a
-    defect: a window that ran out is a rate, a stream the far end cut short is a failed transfer.
+    defect: a window that ran out on a stream still receiving bytes is a rate, a stream that fell
+    quiet or hung up inside its window is a failed transfer. ``declared`` is the body size the target
+    itself announced, and it is the only honest divisor: without it a byte count has no provenance
+    and the run says so rather than dividing by what the operator happened to type (§21.1).
     """
 
     bytes: int = 0
     handshake_ms: float = 0.0
-    status: str | None = None
+    status: str | None = None            # the proxy's answer to CONNECT
+    target_status: str | None = None     # the far end's answer, which is a different fact
     error: str | None = None
     ended: str = ENDED_ERROR
+    declared: int | None = None
+    max_gap_ms: float = 0.0   # longest silence seen anywhere in the run: jitter, an observed fact
+    final_gap_ms: float = 0.0  # silence at the deadline: the only gap that can mean "this stopped"
 
 
 def open_tunnel(proxy: Endpoint, dial: Endpoint, seconds: float,
@@ -702,8 +725,10 @@ def open_tunnel(proxy: Endpoint, dial: Endpoint, seconds: float,
             if not outcome.status.startswith("200"):
                 outcome.error = f"proxy answered {outcome.status}"
                 return outcome
-            stream = _upgrade(sock, dial.host, target)
-            outcome.bytes, outcome.ended = _drain(stream, seconds, stop, target)
+            stream, target_status, declared, preface = _upgrade(sock, dial.host, target)
+            outcome.target_status = target_status
+            outcome.declared = declared
+            outcome.ended = _drain(stream, seconds, stop, preface, outcome)
         finally:
             sock.close()
     except Exception as exc:  # noqa: BLE001 -- reported per tunnel, never raised over the run
@@ -713,47 +738,197 @@ def open_tunnel(proxy: Endpoint, dial: Endpoint, seconds: float,
     return outcome
 
 
-def _upgrade(sock: socket.socket, host: str, target: Target | None) -> socket.socket:
-    """Wrap a fresh tunnel in TLS when the destination is a real HTTPS server."""
-    if target is None or not target.tls:
-        request = f"GET /stream HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-        sock.sendall(request.encode())
-        return sock
-    context = ssl.create_default_context()
-    secure = context.wrap_socket(sock, server_hostname=host)
-    request = (f"GET {target.path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: morok-bench\r\n"
+def http_status(head_text: bytes) -> str:
+    """Return the bare three-digit status code.
+
+    Raises if the status line lacks a version and code or has an invalid code. A missing reason phrase
+    is tolerated on purpose: RFC 9112 allows it to be empty, and refusing such a response would report
+    a working bridge as broken.
+    """
+    fields = head_text.split(b" ", STATUS_LINE_FIELDS)
+    if len(fields) < STATUS_LINE_FIELDS:
+        raise ValueError("target returned no status code")
+    code = fields[1]
+    if len(code) != STATUS_CODE_DIGITS or not code.isdigit():
+        raise ValueError(f"target returned invalid status code {code.decode(errors='replace')!r}")
+    return code.decode(errors="replace")
+
+
+def _read_response_head(stream: socket.socket) -> tuple[str, int | None, bytes]:
+    """Read the answer's head and hand back the body bytes that already arrived with it.
+
+    Returns ``(status, declared_length, preface)``. ``declared_length`` is the target's own
+    ``Content-Length``, or ``None`` when the body was announced no other way than by closing the
+    connection — and in that case the caller has no divisor with provenance, so it must report the
+    fraction as asserted rather than as completion (§21.1). Bytes read past the blank line are
+    returned, not dropped: ``recv`` cannot stop at a boundary, and discarding a buffer would
+    understate every tunnel by the size of that buffer.
+    """
+    head = b""
+    while b"\r\n\r\n" not in head:
+        piece = stream.recv(4096)
+        if not piece:
+            raise ConnectionError("target closed before answering the request")
+        head += piece
+        if len(head) > MAX_RESPONSE_HEAD:
+            raise ConnectionError(f"target head passed {MAX_RESPONSE_HEAD} bytes")
+    head_text, _, preface = head.partition(b"\r\n\r\n")
+    status = http_status(head_text)
+    declared: int | None = None
+    for line in head_text.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        folded = name.decode(errors="replace").strip().lower()
+        if folded == "content-length":
+            try:
+                declared = int(value.strip())
+            except ValueError:
+                declared = None
+    return status, declared, preface
+
+
+def _upgrade(sock: socket.socket, host: str, target: Target | None
+             ) -> tuple[socket.socket, str, int | None, bytes]:
+    """Ask the far end for a body over a fresh tunnel, and read what it answered with.
+
+    Live mode wraps the tunnel in TLS and verifies the certificate: the harness never intercepts
+    (design I3). A non-``2xx`` is raised, not drained — a ``404`` with a small body used to be
+    reported here as a truncated ``200``, which is the same mistake as accepting ``200`` as success.
+    """
+    stream: socket.socket = sock
+    path = "/stream"
+    if target is not None and target.tls:
+        stream = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        path = target.path
+    request = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: morok-bench\r\n"
                f"Accept-Encoding: identity\r\nConnection: close\r\n\r\n")
-    secure.sendall(request.encode())
-    return secure
+    stream.sendall(request.encode())
+    try:
+        status, declared, preface = _read_response_head(stream)
+    except ValueError as exc:
+        # The messages already name the target; re-wrapping keeps the error class about the tunnel
+        # without repeating the word.
+        raise ConnectionError(str(exc)) from exc
+    if not status.startswith("2"):
+        raise ConnectionError(f"target answered {status}")
+    return stream, status, declared, preface
 
 
 def _drain(stream: socket.socket, seconds: float, stop: threading.Event,
-           target: Target | None) -> tuple[int, str]:
-    """Read one tunnel to its end, and report *how* it ended.
+           preface: bytes, outcome: TunnelOutcome) -> str:
+    """Read one tunnel to its end, keeping the running byte count on the outcome as it goes.
 
-    ``cap`` means the transfer got everything it asked for, ``window`` means the measurement window
-    ran out with the stream still healthy, ``eof`` means the far end hung up while the window still
-    had time. Only the last is a defect, and telling them apart is what makes a low byte count
-    interpretable instead of merely small (design §21.1).
+    Four endings, because three were not enough: *cap* — the announced body arrived; *window-live* —
+    the window ran out while bytes were still coming, which is a rate; *window-stalled* — the window
+    ran out with the stream silent and the announced body incomplete, which is not a rate but a
+    transfer that stopped; *eof* — the far end hung up inside the window. Only the first two are
+    measurements of speed. When the target announced no length, ``cap`` is unreachable and the run
+    says the divisor was asserted rather than declared (§21.1).
+
+    Bytes are recorded as they arrive rather than at the end, because the endings that matter most —
+    a reset, an exception mid-pump — are exactly the ones that never reach the return statement. A
+    tunnel that moved 936 KB and was reset must not be reported as having moved nothing.
+
+    ``max_gap_ms`` and ``final_gap_ms`` are both recorded because they answer different questions, and
+    the first one turned out not to answer the question the stall bound is asked. A pause long enough to
+    matter is a hole in the middle of a run that may then resume and finish: measured on a live tunnel,
+    an 8 s freeze of the carrying process was followed by a completed body, and the longest-gap rule
+    called that a stop. So the verdict reads the silence in force when the window closes, and the longest
+    silence stays in the report as the jitter it is (§21.1).
     """
+    expected = outcome.declared or 0
     deadline = time.monotonic() + seconds
-    received = 0
-    cap = target.max_bytes if target is not None else 0
-    ended = ENDED_WINDOW
+    received = len(preface)
+    outcome.bytes = received
+    last_byte = time.monotonic()
+
+    def note_gap() -> float:
+        """Record the silence since the last byte and return it, in milliseconds."""
+        gap = (time.monotonic() - last_byte) * 1000.0
+        outcome.max_gap_ms = max(outcome.max_gap_ms, gap)
+        return gap
+
+    # Silence any real link can produce is not a stall; silence that ends the window is. The bound is a
+    # share of the window as well as a floor, because a fixed second calls every slow stream dead as soon
+    # as the window gets short, and a false failure is as useless as a missed one.
+    stall_after = max(STALL_SEC, STALL_RATIO * seconds)
     while time.monotonic() < deadline and not stop.is_set():
-        data = stream.recv(CHUNK)
+        if expected and received >= expected:
+            note_gap()
+            return ENDED_CAP
+        stream.settimeout(max(min(POLL_SEC, deadline - time.monotonic()), 0.01))
+        try:
+            data = stream.recv(CHUNK)
+        except TimeoutError:
+            note_gap()
+            continue
         if not data:
-            ended = ENDED_EOF
-            break
+            if expected and received < expected:
+                return ENDED_EOF
+            return ENDED_CAP if expected else ENDED_WINDOW_LIVE
         received += len(data)
-        if cap and received >= cap:
-            ended = ENDED_CAP
-            break
-    return received, ended
+        outcome.bytes = received
+        note_gap()
+        last_byte = time.monotonic()
+    outcome.final_gap_ms = note_gap()
+    # A stall is only a stall against a promise. With no announced length there is no incomplete
+    # transfer to report, only an unfinished measurement, so silence must never fail such a level.
+    if expected and received < expected and outcome.final_gap_ms >= stall_after * 1000.0:
+        return ENDED_WINDOW_STALLED
+    return ENDED_WINDOW_LIVE
+
+
+def summarize_level(results: list[TunnelOutcome], wall: float, tunnels: int,
+                    tunnel_bytes: int) -> dict:
+    """Reduce one level's tunnels to a report row, naming the source of every denominator.
+
+    A tunnel that got its `200` and moved less than the body is not a fast level, and the word "less"
+    needs a source: the target's own Content-Length when it sent one, otherwise the operator's
+    ``--target-bytes`` — with the row reporting which of the two divided it, because those are not the
+    same kind of claim (§21.1).
+    """
+    total = sum(item.bytes for item in results)
+    per_tunnel = [item.bytes / wall / MIB for item in results if item.bytes]
+    handshakes = [item.handshake_ms for item in results]
+    errors: dict[str, int] = {}
+    for item in results:
+        if item.error:
+            errors[item.error] = errors.get(item.error, 0) + 1
+    moved = [item for item in results if not item.error]
+    moved_bytes = sum(item.bytes for item in moved)
+    expected_bytes = sum(item.declared if item.declared is not None else tunnel_bytes
+                         for item in moved)
+    proven = sum(1 for item in moved if item.declared is not None)
+    source = ("declared" if moved and proven == len(moved) else "mixed" if proven else "asserted")
+    return {
+        "tunnels": tunnels,
+        "wall_sec": round(wall, 3),
+        "bytes": total,
+        "expected_bytes": expected_bytes,
+        "expected_source": source,
+        "declared_bytes": sorted({item.declared for item in moved
+                                  if item.declared is not None}) or None,
+        "delivered": round(moved_bytes / expected_bytes, 4) if expected_bytes else None,
+        "incomplete_tunnels": sum(1 for item in moved if item.ended == ENDED_EOF),
+        "stalled_tunnels": sum(1 for item in moved if item.ended == ENDED_WINDOW_STALLED),
+        "max_gap_ms": round(max((item.max_gap_ms for item in moved), default=0.0), 1),
+        "final_gap_ms": round(max((item.final_gap_ms for item in moved), default=0.0), 1),
+        "window_limited_tunnels": sum(1 for item in moved
+                                      if item.ended in (ENDED_WINDOW_LIVE, ENDED_WINDOW_STALLED)),
+        "aggregate_mib_s": round(total / wall / MIB, 3),
+        "per_tunnel_p50_mib_s": round(quantile(per_tunnel, 0.50) or 0.0, 3),
+        "per_tunnel_p95_mib_s": round(quantile(per_tunnel, 0.95) or 0.0, 3),
+        "time_to_200_p50_ms": round(quantile(handshakes, 0.50) or 0.0, 2),
+        "time_to_200_p95_ms": round(quantile(handshakes, 0.95) or 0.0, 2),
+        "errors": errors,
+    }
 
 
 def run_level(sut: Sut, env: Environment, tunnels: int, seconds: float) -> dict:
-    """Run one concurrency level and reduce it to a report row."""
+    """Run one concurrency level and reduce it to a report row.
+
+    The threads and the clock live here; the meaning of what they produced lives in
+    ``summarize_level``, so a verdict can be tested without a live tunnel.
+    """
     stop = threading.Event()
     results: list[TunnelOutcome] = []
     lock = threading.Lock()
@@ -771,36 +946,7 @@ def run_level(sut: Sut, env: Environment, tunnels: int, seconds: float) -> dict:
     for thread in threads:
         thread.join()
     wall = max(time.monotonic() - began, 1e-9)
-
-    total = sum(item.bytes for item in results)
-    per_tunnel = [item.bytes / wall / MIB for item in results if item.bytes]
-    handshakes = [item.handshake_ms for item in results]
-    errors: dict[str, int] = {}
-    for item in results:
-        if item.error:
-            errors[item.error] = errors.get(item.error, 0) + 1
-    # A tunnel that got its `200` and moved less than the body is not a fast level. Two endings look
-    # alike in the byte count and mean opposite things: the window running out is a rate, the far end
-    # hanging up inside the window is a failed transfer (design §21.1).
-    truncated = sum(1 for item in results if not item.error and item.ended == ENDED_EOF
-                    and item.bytes < env.tunnel_bytes)
-    windowed = sum(1 for item in results if not item.error and item.ended == ENDED_WINDOW)
-    requested = tunnels * env.tunnel_bytes
-    return {
-        "tunnels": tunnels,
-        "wall_sec": round(wall, 3),
-        "bytes": total,
-        "expected_bytes": requested,
-        "delivered": round(total / requested, 4) if requested else None,
-        "incomplete_tunnels": truncated,
-        "window_limited_tunnels": windowed,
-        "aggregate_mib_s": round(total / wall / MIB, 3),
-        "per_tunnel_p50_mib_s": round(quantile(per_tunnel, 0.50) or 0.0, 3),
-        "per_tunnel_p95_mib_s": round(quantile(per_tunnel, 0.95) or 0.0, 3),
-        "time_to_200_p50_ms": round(quantile(handshakes, 0.50) or 0.0, 2),
-        "time_to_200_p95_ms": round(quantile(handshakes, 0.95) or 0.0, 2),
-        "errors": errors,
-    }
+    return summarize_level(results, wall, tunnels, env.tunnel_bytes)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -889,17 +1035,41 @@ def build_environment(args: argparse.Namespace, stop: threading.Event) -> Enviro
                        tunnel_bytes=args.origin_bytes)
 
 
+def check_target_size(level: dict, requested: int) -> None:
+    """Stop a run whose promised body and announced body disagree.
+
+    ``--target-bytes`` is what the operator typed; ``Content-Length`` is what the target said. When
+    both exist and differ, every delivered fraction in the run divides by the wrong number, so this is
+    a startup error naming both rather than a footnote the reader has to remember (§21.1).
+    """
+    declared = level.get("declared_bytes") or []
+    if len(declared) > 1 or any(value != requested for value in declared):
+        seen = ", ".join(str(value) for value in declared) or "nothing"
+        raise SystemExit(
+            f"error: --target-bytes says {requested}, but the target declared {seen}; the divisor of "
+            f"every delivered fraction would be wrong. Correct --target-bytes, or point --target-path "
+            f"at the endpoint you meant")
+
+
 def run_ramp(args: argparse.Namespace, sut: Sut, env: Environment, report: dict) -> None:
     """Drive every concurrency level, printing one line as each finishes."""
     for level in [int(value) for value in args.tunnels.split(",") if value.strip()]:
         outcome = run_level(sut, env, level, args.seconds)
         report["levels"].append(outcome)
+        if env.target is not None and len(report["levels"]) == 1:
+            check_target_size(outcome, args.target_bytes)
         delivered = outcome["delivered"]
-        body = f"delivered {delivered * 100:5.1f}%" if delivered is not None else "delivered   n/a"
+        divisor = (f"{outcome['expected_bytes']}B {outcome['expected_source']}"
+                   if delivered is not None else "no divisor")
+        body = (f"delivered {delivered * 100:5.1f}% of {divisor}" if delivered is not None
+                else "delivered   n/a")
         if outcome["incomplete_tunnels"]:
             body += f" SHORT({outcome['incomplete_tunnels']})"
-        if outcome["window_limited_tunnels"]:
-            body += f" win({outcome['window_limited_tunnels']})"
+        if outcome["stalled_tunnels"]:
+            body += f" STALL({outcome['stalled_tunnels']})"
+        live = outcome["window_limited_tunnels"] - outcome["stalled_tunnels"]
+        if live:
+            body += f" win({live})"
         print(f"{level:>4} tunnels  {outcome['aggregate_mib_s']:>9} MiB/s   "
               f"tunnel p50 {outcome['per_tunnel_p50_mib_s']:>7} "
               f"p95 {outcome['per_tunnel_p95_mib_s']:>7}   "
@@ -924,11 +1094,18 @@ def check_invariant(env: Environment, report: dict, watch: DirectWatch | None) -
             "note": "skipped (--no-watch) or it could not be set up; see the WARN above"}
         report["check"] = "host-sockets" if seen["host_level_check"] else "unavailable"
         report["host_samples"] = seen["samples"]
+        report["host_samples_missed"] = seen.get("missed_samples", 0)
         report["direct_peers"] = seen["direct_peers"]
         report["direct_connections"] = seen["direct_connections"]
         report["invariant_ok"] = bool(seen["host_level_check"]) and seen["direct_connections"] == 0
         if not seen["host_level_check"]:
             report["invariant_note"] = seen["note"]
+        elif seen.get("missed_samples"):
+            # The check ran, but not on every sample. Freezing the process that holds an egress is enough
+            # to lose one query, and a record should say how much of the run was actually watched.
+            print(f"WARN: the direct-connection watcher lost {seen['missed_samples']} of "
+                  f"{seen['missed_samples'] + seen['samples']} ss queries while the ramp ran",
+                  file=sys.stderr)
         elif not any(level["bytes"] for level in report["levels"]):
             # Zero successful bytes means the check watched an idle process: it proves nothing, in
             # either direction, and must not be read as a pass.
@@ -945,32 +1122,57 @@ def check_invariant(env: Environment, report: dict, watch: DirectWatch | None) -
           f"traversing an egress -- the bridge went direct (design I1)", file=sys.stderr)
 
 
-def check_completion(env: Environment, report: dict, args: argparse.Namespace) -> bool:
-    """Refuse to publish a rate for a level whose streams were cut short.
+def check_completion(report: dict, args: argparse.Namespace) -> bool:
+    """Refuse to publish a rate for a level that did not carry its traffic.
 
-    A tunnel can stop below the announced body for two reasons, and only one of them is a defect: the
-    measurement window running out with the stream healthy (a rate, and the expected shape of a busy
-    level), or the far end hanging up inside the window (a transfer that never happened, reported as
-    a fast level). This fails the run on the second and only reports the first (design §21.1).
+    Three things stop a level from being a measurement of speed: a stream the far end cut short inside
+    its window, a stream that fell silent below its announced body, and a tunnel that errored at all —
+    an errored tunnel leaves the level with nothing to average, and a level printed as "errors 1" while
+    exiting zero is the mistake this gate exists to make impossible (§21.1). A divisor the target never
+    announced cannot certify completion either, so an asserted level fails for that reason too.
     """
-    short = [level["tunnels"] for level in report["levels"] if level["incomplete_tunnels"]]
-    windowed = [level["tunnels"] for level in report["levels"] if level["window_limited_tunnels"]]
-    report["levels_incomplete"] = short
+    cut = [level["tunnels"] for level in report["levels"] if level["incomplete_tunnels"]]
+    stalled = [level["tunnels"] for level in report["levels"] if level["stalled_tunnels"]]
+    failed = [level["tunnels"] for level in report["levels"] if sum(level["errors"].values())]
+    unproven = [level["tunnels"] for level in report["levels"]
+                if level.get("expected_source") not in (None, "declared")]
+    windowed = [level["tunnels"] for level in report["levels"]
+                if level["window_limited_tunnels"] - level["stalled_tunnels"]]
+    report["levels_incomplete"] = cut
+    report["levels_stalled"] = stalled
+    report["levels_errored"] = failed
+    report["levels_unproven_divisor"] = unproven
     report["levels_window_limited"] = windowed
     if windowed:
         print(f"note: level(s) {', '.join(map(str, windowed))} ran the window out with bodies still "
-              f"open; their aggregate is a steady-state rate, not a completion", file=sys.stderr)
-    if not short:
+              f"arriving; their aggregate is a steady-state rate, not a completion", file=sys.stderr)
+    causes = {"cut short": cut, "stalled": stalled, "errored": failed, "asserted divisor": unproven}
+    failing = sorted({name for names in causes.values() for name in names})
+    if not failing:
         return True
+    detail = "; ".join(f"{label}: level(s) {', '.join(map(str, names))}"
+                       for label, names in causes.items() if names)
     if args.allow_partial:
-        print(f"WARN: level(s) {', '.join(map(str, short))} had bodies cut short mid-window; accepted "
-              f"by --allow-partial, so their rates are not comparable with completed levels",
-              file=sys.stderr)
+        print(f"WARN: {detail}; accepted by --allow-partial, so those levels are not comparable with "
+              f"completed ones", file=sys.stderr)
         return True
-    print(f"FAIL: level(s) {', '.join(map(str, short))} closed streams before "
-          f"{env.tunnel_bytes} bytes per tunnel with the window still open -- a truncated body is not "
-          f"a fast level. Fix the cut, or pass --allow-partial to report it anyway", file=sys.stderr)
+    print(f"FAIL: {detail} — a stopped, errored or unverified transfer is not a fast level "
+          f"(cut = the far end hung up inside the window, stalled = no byte arrived for the final part "
+          f"of the window below the announced body, asserted divisor = the target declared no "
+          f"Content-Length, so completion cannot be certified). Pass --allow-partial to report them "
+          f"anyway", file=sys.stderr)
     return False
+
+
+def loopback_only(endpoints: list[str]) -> bool:
+    """Whether every egress the SUT may dial sits on this machine.
+
+    Decides what an empty peer whitelist means: nothing discovered (a tunnel that is down), or nothing
+    *to* discover, because the node's egress fans out to whatever the client asks for rather than
+    speaking to one far end — which is how `scripts/staging-socks-direct.py` looks to this check.
+    """
+    return bool(endpoints) and all(host.startswith(("127.", "::1", "[::1]"))
+                                   for host, _, _ in (e.rpartition(":") for e in endpoints))
 
 
 def build_watch(args: argparse.Namespace, env: Environment, launched_pid: int | None
@@ -998,7 +1200,7 @@ def build_watch(args: argparse.Namespace, env: Environment, launched_pid: int | 
               "direct-connection check reports 'not run'; name the process with --watch-pid",
               file=sys.stderr)
         return None
-    if not allowed:
+    if not allowed and not loopback_only(env.egress_endpoints):
         # Without a discovered egress peer the whitelist has nothing legitimate in it, and every
         # remote socket of the SUT would read as a leak -- a false failure on a tunnel that is merely
         # down. The check declines rather than guessing.
@@ -1053,7 +1255,7 @@ def main(argv: list[str] | None = None) -> int:
         env.close()
     check_invariant(env, report, watch)
     verdict = bool(report["invariant_ok"])
-    verdict = check_completion(env, report, args) and verdict
+    verdict = check_completion(report, args) and verdict
     write_report(report, args.out)
     return 0 if verdict else 1
 
