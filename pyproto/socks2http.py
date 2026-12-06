@@ -64,6 +64,53 @@ MAX_FAILS = 1             # consecutive failures that mark an egress dead
 FAIL_TIMEOUT = 60.0       # seconds a dead egress stays out of selection
 ALLOW_PORTS: set[int] = set()   # empty = unrestricted; filled from --allow-port
 
+# A stream whose first octet cannot begin a method is not HTTP, and saying so is the whole point
+# of this table (§8). The keys are the fixed local reasons; the values go to the client, so they
+# name the fix rather than the symptom. Every method this front serves starts with an ASCII
+# letter, as does every entry of the IANA method registry, so no TLS parsing is involved: one
+# octet decides, and the bytes behind it are never read or logged (a ClientHello carries the
+# destination name in cleartext SNI — I4).
+NOT_HTTP: dict[str, str] = {
+    "tls-on-cleartext-listener":
+        "this listener is a cleartext HTTP CONNECT proxy, not a TLS one: write the proxy URL "
+        "with http://, not https://",
+    "socks-on-http-listener":
+        "this listener speaks HTTP CONNECT, not SOCKS5: point a socks5:// client at the SOCKS "
+        "port of the tunnel, or use this port with an http:// proxy URL",
+    "not-http":
+        "the first bytes of this connection are not an HTTP request; this listener serves "
+        "cleartext HTTP CONNECT through a proxy URL written with http://",
+}
+# Leading blank lines and spaces stay for the header parser: rejecting them here would be a
+# stricter client contract than the program had before.
+_OCTET_MAY_BE_HTTP = (0x09, 0x0A, 0x0D, 0x20)
+
+
+def classify_first_octet(first: int) -> str:
+    """The fixed reason for a first octet that cannot begin a method."""
+    if first in (0x16, 0x80):        # TLS record header (handshake) / legacy SSLv2-compatible hello
+        return "tls-on-cleartext-listener"
+    if first == 0x05:                # SOCKS5 greeting version byte
+        return "socks-on-http-listener"
+    return "not-http"
+
+
+class Counters:
+    """The bridge's own counters, as they appear in the status document. One thread per
+    connection, so the increments live behind a lock."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.not_http = 0
+
+    def note_non_http(self) -> None:
+        with self._lock:
+            self.not_http += 1
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {"not_http": self.not_http}
+
 
 def _tune(s: socket.socket) -> None:
     """The TCP_KEEP* options are not all present everywhere, hence getattr; missing ones
@@ -298,13 +345,29 @@ def open_tunnel(pool: Pool, host: str, target_port: int) -> tuple[socket.socket,
 
 
 def handle(conn: socket.socket, pool: Pool, idle_timeout: float = IDLE_TIMEOUT,
-           status_payload: dict | None = None) -> None:
+           status_payload: dict | None = None, counters: Counters | None = None) -> None:
     up: Upstream | None = None
     upstream: socket.socket | None = None
     try:
         _tune(conn)
         conn.settimeout(REQUEST_TIMEOUT)
-        buf = b""
+        # Classify before parsing. A client whose proxy URL says https:// opens TLS on this port,
+        # and a handshake contains no empty line for the loop below to stop on: the reference read
+        # that as a slow client, waited out REQUEST_TIMEOUT and closed with no answer at all, which
+        # the client reports as a broken tunnel and the operator goes to debug ssh (§8).
+        buf = conn.recv(4096)
+        if not buf:
+            return
+        if not buf[:1].isalpha() and buf[0] not in _OCTET_MAY_BE_HTTP:
+            reason = classify_first_octet(buf[0])
+            if counters is not None:
+                counters.note_non_http()
+            sys.stderr.write(f"socks2http: {reason} (first octet {buf[0]:#04x})\n")
+            body = NOT_HTTP[reason].encode()
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
+                         + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                         + body)
+            return
         while b"\r\n\r\n" not in buf:
             chunk = conn.recv(4096)
             if not chunk:
@@ -321,9 +384,11 @@ def handle(conn: socket.socket, pool: Pool, idle_timeout: float = IDLE_TIMEOUT,
         # The request line is either origin-form ("/_bridge/status") or absolute-form
         # ("http://<listen>/_bridge/status"), so this matches on a substring.
         if method in ("GET", "HEAD") and "/_bridge/status" in target:
-            body = json.dumps({"bridge": "socks2http", "pid": os.getpid(),
-                               **pool.status(), **(status_payload or {})},
-                              ensure_ascii=False).encode()
+            doc = {"bridge": "socks2http", "pid": os.getpid(), **pool.status(),
+                   **(status_payload or {})}
+            if counters is not None:
+                doc["connections"] = counters.snapshot()
+            body = json.dumps(doc, ensure_ascii=False).encode()
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                          + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
                          + body)
@@ -464,6 +529,7 @@ def main() -> int:
                       "allow_ports": sorted(ALLOW_PORTS) or "all"}
     # A thread per connection with no ceiling is an fd exhaustion you cannot answer with anything.
     slots = threading.Semaphore(a.max_conns)
+    counters = Counters()
     sys.stderr.write(f"socks2http: http-connect on {listen_host}:{listen_port} -> "
                      f"socks5 [{', '.join(u.addr for u in ups)}] strategy={a.strategy} "
                      f"(idle={a.idle_timeout:g}s max={a.max_conns} "
@@ -486,7 +552,7 @@ def main() -> int:
 
         def worker(conn=conn):
             try:
-                handle(conn, pool, a.idle_timeout, status_payload)
+                handle(conn, pool, a.idle_timeout, status_payload, counters)
             finally:
                 slots.release()
 

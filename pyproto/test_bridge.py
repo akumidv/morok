@@ -19,9 +19,11 @@ import json
 import os
 import select
 import socket
+import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -126,9 +128,13 @@ def start_socks_server(seen: list[str]) -> tuple[socket.socket, int]:
     return srv, port
 
 
-def start_bridge(port: int, socks: str, extra: tuple[str, ...] = ()) -> subprocess.Popen:
+def start_bridge(port: int, socks: str, extra: tuple[str, ...] = (),
+                 log_path: str | None = None) -> subprocess.Popen:
+    # stderr goes to a file only where a test asserts on the log; elsewhere it stays on the
+    # suite's own stderr, which is what makes a refused CONNECT visible while debugging.
+    err = open(log_path, "wb") if log_path else None      # None: inherit the suite's stderr
     proc = subprocess.Popen([sys.executable, BRIDGE_PY, "--listen", f"127.0.0.1:{port}",
-                             "--socks", socks, *extra])
+                             "--socks", socks, *extra], stderr=err)
     wait_port(port)
     return proc
 
@@ -317,6 +323,78 @@ try:
     u = wait_status_dead(PROBE_BRIDGE, 30.0)
     print(f"  {u['addr']} alive={u['alive']} consecutive={u['consecutive']} "
           f"down_s={u['down_s']} err={u['last_error'][:48]}")
+
+    print("=== a foreign protocol on the listener is refused on its first octet (§8) ===")
+    # Own bridge on an own egress relay, so "nothing was dialed" is a statement about this
+    # instance's counters and not about traffic from the sections above.
+    log_path = os.path.join(tempfile.gettempdir(), f"bridge-nonhttp-{os.getpid()}.log")
+    seen_x: list[str] = []
+    _, SOCKS_X = start_socks_server(seen_x)
+    NON_HTTP_BRIDGE = free_port()
+    br6 = start_bridge(NON_HTTP_BRIDGE, f"127.0.0.1:{SOCKS_X}", log_path=log_path)
+    procs.append(br6)
+
+    def expect_400(payload: bytes, label: str) -> str:
+        s = socket.create_connection(("127.0.0.1", NON_HTTP_BRIDGE), timeout=CONNECT_TIMEOUT)
+        s.sendall(payload)
+        try:
+            head, rest = read_head(s)
+        except OSError:                                # no answer at all: the reference behaviour
+            head, rest = b"(no reply within the client timeout)", b""
+        finally:
+            s.close()
+        st = head.split(b"\r\n", 1)[0].decode()
+        body = rest.decode(errors="replace")
+        print(f"  {label:22} -> {st} | {body[:58]}")
+        if "400" not in st:
+            fails.append(f"{label}: not 400")
+        return body
+
+    tls_body = expect_400(b"\x16\x03\x01\x00\xf1" + bytes(range(0x20, 0x60)), "tls record")
+    if "http://" not in tls_body:
+        fails.append("tls refusal does not name the http:// form")
+    expect_400(b"\x05\x01\x00", "socks greeting")
+    expect_400(b"\x00\x00\x00\x00", "unrecognised octet")
+
+    # The same thing from a real TLS stack: the client must be refused at once rather than sit
+    # out the request timeout, which is the failure this whole section exists to pin.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw = socket.create_connection(("127.0.0.1", NON_HTTP_BRIDGE), timeout=CONNECT_TIMEOUT)
+    started = time.monotonic()
+    try:
+        ctx.wrap_socket(raw, server_hostname="sni-marker-invalid.test").do_handshake()
+        fails.append("a TLS handshake to a cleartext listener succeeded")
+    except OSError as exc:
+        took = time.monotonic() - started
+        print(f"  real ClientHello       -> refused in {took:.2f} s "
+              f"(request timeout is 20 s): {type(exc).__name__}")
+        if took >= 5.0:
+            fails.append(f"the refusal waited {took:.1f} s")
+    else:
+        raw.close()
+
+    st, sbody = raw_http(NON_HTTP_BRIDGE, "/_bridge/status")
+    doc = json.loads(sbody)
+    upx = doc["upstreams"][0]
+    not_http = doc.get("connections", {}).get("not_http")
+    print(f"  egress ok={upx['ok']} fails={upx['fails']} active={upx['active']} "
+          f"| relay saw {seen_x} | connections={doc.get('connections')}")
+    if seen_x:
+        fails.append("a foreign protocol reached an egress")
+    if (upx["ok"], upx["fails"], upx["active"]) != (0, 0, 0):
+        fails.append("the refusal moved egress counters")
+    if not_http != 4:
+        fails.append(f"not_http={not_http}, expected 4")
+    with open(log_path, encoding="utf-8") as fh:
+        log = fh.read()
+    for reason in ("tls-on-cleartext-listener", "socks-on-http-listener", "not-http"):
+        if reason not in log:
+            fails.append(f"log carries no {reason!r}")
+    if "sni-marker-invalid.test" in log:
+        fails.append("SNI from the handshake reached the log (I4)")
+    os.unlink(log_path)
 finally:
     for p in procs:
         try:
